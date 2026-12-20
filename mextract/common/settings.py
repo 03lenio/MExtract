@@ -29,7 +29,7 @@ def get_settings() -> Settings:
 
     return Settings(
         redis_url=require("REDIS_URL"),
-        api_key=require("API_KEY"),
+        api_key=require("MEXTRACT_API_KEY"),
         public_url=require("PUBLIC_URL").rstrip("/"),
         allowed_origins=env_set("ALLOWED_ORIGINS") or frozenset({"*"}),
         browser_ws_url=ws,
