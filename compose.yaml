@@ -1,0 +1,86 @@
+name: mextract
+
+# app          sniffs pages for streams (POST /resolve) and relays them to players (GET /s/...)
+# browserless  the Firefox the app drives here; the app image also has its own, used when
+#              BROWSER_WS_URL is set to empty in .env
+# redis        the stream records (Valkey, Redis-compatible); only the app reaches it
+
+services:
+  app:
+    build: .
+    image: mextract
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8100}:8000"
+    environment:
+      REDIS_URL: redis://app:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379/0
+      API_KEY: ${API_KEY:?set API_KEY in .env}
+      # Where the *browser* reaches this app; goes into every src link.
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8100}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-*}
+      MAX_CONCURRENT: ${MAX_CONCURRENT:-2}
+      SNIFF_TIMEOUT: ${SNIFF_TIMEOUT:-25}
+      KEEP_RECORDS_DAYS: ${KEEP_RECORDS_DAYS:-30}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # "-" not ":-": BROWSER_WS_URL= (empty) in .env picks the built-in Firefox.
+      BROWSER_WS_URL: ${BROWSER_WS_URL-ws://browserless:3000/firefox/playwright}
+      BROWSERLESS_TOKEN: ${BROWSERLESS_TOKEN:?set BROWSERLESS_TOKEN in .env}
+    # Firefox uses shared memory; Docker's default of 64 MB is too small for it.
+    shm_size: 1gb
+    # default: where other services (e.g. via `include`) reach it as http://app:8000
+    networks: [default, store, browser]
+    depends_on:
+      redis: { condition: service_healthy }
+      browserless: { condition: service_started }
+
+  browserless:
+    # Accepts Playwright clients 1.61-1.65; keep in step with requirements.txt.
+    image: ghcr.io/browserless/firefox:v2.66.0
+    restart: unless-stopped
+    environment:
+      TOKEN: ${BROWSERLESS_TOKEN:?set BROWSERLESS_TOKEN in .env}
+      CONCURRENT: ${MAX_CONCURRENT:-2}
+      QUEUED: 10
+      # The app holds one connection open for good; any other value cuts it after that
+      # many ms (and a sniff running at that moment with it). 0 = no limit.
+      TIMEOUT: 0
+    shm_size: 1gb
+    networks: [browser]
+    # No published port: only the app can reach it.
+
+  redis:
+    image: valkey/valkey:8.1-alpine
+    user: valkey
+    restart: unless-stopped
+    environment:
+      APP_PW: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    # Users and their rights (ACL). Written at start so the password comes from .env.
+    #   default  off: no access without a user
+    #   app      read and write stream:* and page:*, no admin/dangerous commands
+    command:
+      - sh
+      - -c
+      - |
+        cat > /tmp/users.acl <<EOF
+        user default off
+        user app on >$$APP_PW ~stream:* ~page:* +@connection +@read +@write +@transaction -@dangerous
+        EOF
+        exec valkey-server --aclfile /tmp/users.acl --maxmemory 256mb --maxmemory-policy volatile-ttl
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli --user app --pass \"$$APP_PW\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # Snapshots survive restarts, so links handed out stay valid.
+    volumes:
+      - redis-data:/data
+    networks: [store]
+    # No published port: only the app can reach it.
+
+networks:
+  default:
+  store: # app <-> redis
+  browser: # app <-> browserless
+
+volumes:
+  redis-data:
